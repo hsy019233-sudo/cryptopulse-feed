@@ -1,0 +1,92 @@
+# CryptoPulse 聚合 OI：每 5 分鐘抓 OKX / Bitget / Hyperliquid / Bybit 的 OI，加總後發佈到 data 分支。
+# 只要把這一個檔案放進倉庫的 .github/workflows/oi.yml 即可；存檔後會自動跑第一次。
+name: oi-feed
+on:
+  push:
+    branches: [main, master]
+  schedule: [{ cron: '*/5 * * * *' }]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: { group: oi-feed, cancel-in-progress: true }
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: 抓取並加總
+        run: |
+          mkdir -p out
+          cat > fetch.mjs <<'EOF_JS'
+          // 抓 OKX / Bitget / Hyperliquid / Bybit 的永續合約 OI（美元計價），依幣種加總後輸出 JSON。
+          // 任何來源失敗都不會中斷，只是少一個來源。用法：node scripts/fetch.mjs out/oi.json
+          import { mkdirSync, writeFileSync } from 'node:fs';
+          import { dirname } from 'node:path';
+
+          const J = async (url, opt = {}) => {
+            const r = await fetch(url, { ...opt, signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'oi-feed', ...(opt.headers || {}) } });
+            if (!r.ok) throw new Error(`HTTP ${r.status} ${url}`);
+            return r.json();
+          };
+          // 1000PEPE / kPEPE / PEPE 都歸成 PEPE，OI 是美元計價所以可以直接加總
+          const base = s => s.replace(/^(1000000|10000|1000)(?=[A-Z])/, '').replace(/^k(?=[A-Z0-9])/, '');
+          const add = (m, sym, v) => { if (v > 0) m.set(sym + 'USDT', (m.get(sym + 'USDT') || 0) + v); };
+
+          export const SOURCES = {
+            okx: async () => {
+              const j = await J('https://www.okx.com/api/v5/public/open-interest?instType=SWAP'), m = new Map();
+              for (const it of j.data || []) if (it.instId?.endsWith('-USDT-SWAP')) add(m, base(it.instId.replace('-USDT-SWAP', '')), parseFloat(it.oiUsd));
+              return m;
+            },
+            bitget: async () => {
+              const j = await J('https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES'), m = new Map();
+              for (const it of j.data || []) if (it.symbol?.endsWith('USDT')) add(m, base(it.symbol.slice(0, -4)), parseFloat(it.holdingAmount) * parseFloat(it.lastPr));
+              return m;
+            },
+            hyperliquid: async () => {
+              const [meta, ctx] = await J('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'metaAndAssetCtxs' }) });
+              const m = new Map();
+              meta.universe.forEach((u, i) => { if (!u.isDelisted) add(m, base(u.name), parseFloat(ctx[i].openInterest) * parseFloat(ctx[i].markPx)); });
+              return m;
+            },
+            bybit: async () => { // GitHub 的美國機房常被擋，失敗就略過
+              const j = await J('https://api.bybit.com/v5/market/tickers?category=linear'), m = new Map();
+              for (const it of j.result?.list || []) if (it.symbol.endsWith('USDT')) add(m, base(it.symbol.slice(0, -4)), parseFloat(it.openInterestValue));
+              return m;
+            }
+          };
+
+          export async function build() {
+            const names = Object.keys(SOURCES);
+            const res = await Promise.allSettled(names.map(n => SOURCES[n]()));
+            const coins = {}, sources = {}, errors = {};
+            res.forEach((r, i) => {
+              const n = names[i];
+              if (r.status !== 'fulfilled' || r.value.size < 20) { errors[n] = r.status === 'fulfilled' ? `only ${r.value.size}` : String(r.reason?.message || r.reason).slice(0, 80); return; }
+              sources[n] = r.value.size;
+              for (const [sym, v] of r.value) { const c = (coins[sym] ||= { total: 0, by: {} }); c.by[n] = Math.round(v); c.total += v; }
+            });
+            for (const c of Object.values(coins)) c.total = Math.round(c.total);
+            return { ts: Date.now(), sources, errors, coins };
+          }
+
+          if (process.argv[1] && process.argv[1].endsWith('fetch.mjs')) {
+            const out = process.argv[2] || 'oi.json', data = await build();
+            console.log('sources', data.sources, 'errors', data.errors, 'coins', Object.keys(data.coins).length);
+            if (!Object.keys(data.sources).length) { console.error('所有來源都失敗，不覆蓋舊資料'); process.exit(1); }
+            mkdirSync(dirname(out), { recursive: true });
+            writeFileSync(out, JSON.stringify(data));
+          }
+          EOF_JS
+          node fetch.mjs out/oi.json
+      - name: 發佈到 data 分支（每次覆蓋成單一 commit）
+        run: |
+          cd out
+          git init -q -b data
+          git config user.name oi-bot
+          git config user.email oi-bot@users.noreply.github.com
+          git add oi.json
+          git commit -q -m "oi $(date -u +%FT%TZ)"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
